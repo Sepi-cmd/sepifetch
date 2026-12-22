@@ -1,0 +1,10 @@
+# Local clones and temporary files
+.cache/
+ufetch/
+ufetch_temp/
+
+# Editor and OS files
+*.swp
+*.swo
+*~
+.DS_Store
