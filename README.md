@@ -99,6 +99,31 @@ cp config.example "${XDG_CONFIG_HOME:-$HOME/.config}/sepifetch/config"
 Comments start with `#`, values may be quoted, and boolean options accept `on/off`,
 `true/false`, `yes/no`, or `1/0`.
 
+## Binary build with shellc
+
+This branch includes a compiled x86-64 Linux binary named `sepifetch`, generated from
+`fetch.sh` with [shellc](https://github.com/chenzhch/shellc):
+
+```sh
+# Build shellc itself
+cc shellc.c -O2 -o shellc
+
+# Convert fetch.sh into C (traceable mode, no pthread/ptrace requirement)
+./shellc sh fetch.sh -t
+
+# Compile the generated wrapper
+cc fetch.sh.c -O2 -s -o sepifetch
+```
+
+Or simply run `make` (`make regenerate` re-runs shellc if it is installed in `PATH`).
+
+`fetch.sh.c` embeds the obfuscated script and the shellc launcher. The binary still invokes
+`sh` at runtime and uses a temporary FIFO under `/tmp`, so a POSIX shell and a writable
+`/tmp` are required. The wrapper also hardcodes the usage name `sepifetch` because the
+script is executed from a temporary path. The `fetch.sh.c` file and compiled binary
+incorporate shellc runtime code (GPLv3; see `LICENSE-shellc`); `fetch.sh` itself remains
+BSD 3-Clause.
+
 ## Requirements
 
 - Linux with a POSIX `sh` (dash, busybox sh, bash in POSIX mode, etc.)
