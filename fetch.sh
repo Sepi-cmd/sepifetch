@@ -15,7 +15,26 @@ ESC=$(printf '\033')
 show_logo=1
 show_all=0
 use_color=1
-logo_override=${SEPIFETCH_LOGO:-${LOGO:-}}
+logo_override=
+separator='----------------------------------------'
+label_width=10
+fields='OS Kernel Uptime Shell RAM Storage Desktop CPU GPU'
+all_fields='WM Display Host Arch Init Session Terminal Cores Packages Swap Load Processes Locale Timezone IP Battery Temp'
+
+# CLI overrides (applied after the config file is loaded)
+cli_show_logo=
+cli_show_all=
+cli_use_color=
+cli_logo_override=
+cli_logo_override_set=0
+cli_fields=
+cli_fields_set=0
+cli_separator=
+cli_separator_set=0
+cli_label_width=
+cli_label_width_set=0
+cli_config=
+cli_no_config=0
 
 usage() {
 	printf '%s\n' \
@@ -24,12 +43,23 @@ usage() {
 		"Usage: ${0##*/} [options] [logo-name]" \
 		"" \
 		"Options:" \
-		"  -a, --all        Show extra information (WM, display)" \
-		"  -l, --logo       Show the ASCII logo (default)" \
-		"  -L, --no-logo    Hide the ASCII logo" \
-		"      --logo=NAME  Use a specific ufetch logo" \
-		"      --no-color   Disable ANSI colors" \
-		"  -h, --help       Show this help" \
+		"  -a, --all           Show extra fields (same as all=on in config)" \
+		"      --no-all        Hide extra fields even if all=on in config" \
+		"  -c, --config FILE   Use a specific config file" \
+		"      --no-config     Do not load any config file" \
+		"      --fields LIST   Override the field list (whitespace-separated)" \
+		"  -l, --logo          Show the ASCII logo (default)" \
+		"  -L, --no-logo       Hide the ASCII logo" \
+		"      --logo=NAME     Use a specific ufetch logo" \
+		"      --color         Force ANSI colors" \
+		"      --no-color      Disable ANSI colors" \
+		"  -h, --help          Show this help" \
+		"" \
+		"Config: ${XDG_CONFIG_HOME:-$HOME/.config}/sepifetch/config" \
+		"Fields: OS, Kernel, Uptime, Shell, RAM, Storage, Desktop, CPU, GPU," \
+		"        WM, Display, Host, Arch, Init, Session, Terminal, Cores," \
+		"        Packages, Swap, Load, Processes, Locale, Timezone, IP," \
+		"        Battery, Temp" \
 		"" \
 		"Logos are taken from ufetch: https://gitlab.com/jschx/ufetch"
 }
@@ -41,20 +71,54 @@ while [ $# -gt 0 ]; do
 			exit 0
 			;;
 		-a|--all|-all)
-			show_all=1
+			cli_show_all=1
+			;;
+		--no-all)
+			cli_show_all=0
+			;;
+		-c|--config)
+			if [ $# -lt 2 ]; then
+				printf 'sepifetch: %s requires a file argument\n' "$1" >&2
+				exit 2
+			fi
+			cli_config=$2
+			shift
+			;;
+		--config=*)
+			cli_config=${1#--config=}
+			;;
+		--no-config)
+			cli_no_config=1
+			;;
+		--fields)
+			if [ $# -lt 2 ]; then
+				printf 'sepifetch: %s requires an argument\n' "$1" >&2
+				exit 2
+			fi
+			cli_fields=$2
+			cli_fields_set=1
+			shift
+			;;
+		--fields=*)
+			cli_fields=${1#--fields=}
+			cli_fields_set=1
 			;;
 		-l|--logo|-logo)
-			show_logo=1
+			cli_show_logo=1
 			;;
 		-L|--no-logo)
-			show_logo=0
+			cli_show_logo=0
+			;;
+		--color)
+			cli_use_color=1
 			;;
 		--no-color)
-			use_color=0
+			cli_use_color=0
 			;;
 		--logo=*)
-			logo_override=${1#--logo=}
-			show_logo=1
+			cli_logo_override=${1#--logo=}
+			cli_logo_override_set=1
+			cli_show_logo=1
 			;;
 		--)
 			shift
@@ -66,14 +130,16 @@ while [ $# -gt 0 ]; do
 			exit 2
 			;;
 		*)
-			logo_override=$1
-			show_logo=1
+			cli_logo_override=$1
+			cli_logo_override_set=1
+			cli_show_logo=1
 			;;
 	esac
 	shift
 done
 
-if [ "$use_color" -eq 0 ] || [ -n "${NO_COLOR:-}" ]; then
+setup_colors() {
+if [ "$use_color" -eq 0 ] || { [ -n "${NO_COLOR:-}" ] && [ "$cli_use_color" != 1 ]; }; then
 	c_reset=
 	c_bold=
 	c_red=
@@ -100,6 +166,7 @@ else
 	c_label="${ESC}[1;38;5;31m"     # #0087af
 	c_value="${ESC}[0m"
 fi
+}
 
 trim_string() {
 	tr_val=$1
@@ -117,6 +184,140 @@ trim_string() {
 		esac
 	done
 	printf '%s' "$tr_val"
+}
+
+parse_bool() {
+	case "$1" in
+		1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]|[Ss][Hh][Oo][Ww]|[Aa][Uu][Tt][Oo])
+			printf '1'
+			;;
+		0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd]|[Hh][Ii][Dd][Ee]|[Nn][Oo][Nn][Ee])
+			printf '0'
+			;;
+	esac
+}
+
+strip_config_value() {
+	cfg_strip=$1
+	cfg_strip=$(trim_string "$cfg_strip")
+	case "$cfg_strip" in
+		\"*\")
+			cfg_strip=${cfg_strip#\"}
+			cfg_strip=${cfg_strip%\"}
+			;;
+		\'*\')
+			cfg_strip=${cfg_strip#\'}
+			cfg_strip=${cfg_strip%\'}
+			;;
+		*)
+			case "$cfg_strip" in
+				*" #"*)
+					cfg_strip=${cfg_strip%%" #"*}
+					;;
+			esac
+			case "$cfg_strip" in
+				*"$TAB#"*)
+					cfg_strip=${cfg_strip%%"$TAB#"*}
+					;;
+			esac
+			cfg_strip=$(trim_string "$cfg_strip")
+			;;
+	esac
+	printf '%s' "$cfg_strip"
+}
+
+load_config() {
+	cfg_file=$1
+	while IFS= read -r cfg_line || [ -n "$cfg_line" ]; do
+		cfg_line=$(trim_string "$cfg_line")
+		case "$cfg_line" in
+			''|'#'*)
+				continue
+				;;
+		esac
+		case "$cfg_line" in
+			*=*)
+				;;
+			*)
+				continue
+				;;
+		esac
+		cfg_key=${cfg_line%%=*}
+		cfg_raw=${cfg_line#*=}
+		cfg_key=$(trim_string "$cfg_key")
+		cfg_val=$(strip_config_value "$cfg_raw")
+		case "$cfg_key" in
+			logo|show_logo|show-logo)
+				cfg_bool=$(parse_bool "$cfg_val")
+				if [ -n "$cfg_bool" ]; then
+					show_logo=$cfg_bool
+				fi
+				;;
+			all|show_all|show-all)
+				cfg_bool=$(parse_bool "$cfg_val")
+				if [ -n "$cfg_bool" ]; then
+					show_all=$cfg_bool
+				fi
+				;;
+			color|use_color|use-color)
+				cfg_bool=$(parse_bool "$cfg_val")
+				if [ -n "$cfg_bool" ]; then
+					use_color=$cfg_bool
+				fi
+				;;
+			logo_name|logo-name|logo_override)
+				logo_override=$cfg_val
+				;;
+			separator)
+				separator=$cfg_val
+				;;
+			label_width|label-width)
+				label_width=$cfg_val
+				;;
+			fields)
+				fields=$cfg_val
+				;;
+			all_fields|all-fields)
+				all_fields=$cfg_val
+				;;
+		esac
+	done < "$cfg_file"
+}
+
+resolve_config() {
+	if [ "$cli_no_config" -eq 1 ]; then
+		return
+	fi
+	cfg_path=
+	cfg_explicit=0
+	if [ -n "$cli_config" ]; then
+		cfg_path=$cli_config
+		cfg_explicit=1
+	elif [ -n "${SEPIFETCH_CONFIG:-}" ]; then
+		cfg_path=$SEPIFETCH_CONFIG
+		cfg_explicit=1
+	elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+		cfg_path=$XDG_CONFIG_HOME/sepifetch/config
+	elif [ -n "${HOME:-}" ]; then
+		cfg_path=$HOME/.config/sepifetch/config
+	fi
+	if [ -n "$cfg_path" ] && [ -f "$cfg_path" ] && [ -r "$cfg_path" ]; then
+		load_config "$cfg_path"
+	elif [ "$cfg_explicit" -eq 1 ] && [ -n "$cfg_path" ]; then
+		printf 'sepifetch: cannot read config file: %s\n' "$cfg_path" >&2
+		exit 2
+	fi
+}
+
+count_lines() {
+	cl_count=0
+	cl_line=
+	while IFS= read -r cl_line || [ -n "$cl_line" ]; do
+		if [ -n "$cl_line" ]; then
+			cl_count=$((cl_count + 1))
+		fi
+	done
+	printf '%s' "$cl_count"
 }
 
 format_kib() {
@@ -679,8 +880,448 @@ get_display() {
 	printf '%s' "$res"
 }
 
+get_host() {
+	host_vendor=
+	host_product=
+	host_version=
+	host_out=
+	if [ -r /sys/class/dmi/id/sys_vendor ]; then
+		read -r host_vendor < /sys/class/dmi/id/sys_vendor
+	fi
+	if [ -r /sys/class/dmi/id/product_name ]; then
+		read -r host_product < /sys/class/dmi/id/product_name
+	fi
+	if [ -r /sys/class/dmi/id/product_version ]; then
+		read -r host_version < /sys/class/dmi/id/product_version
+	fi
+	host_vendor=$(trim_string "$host_vendor")
+	host_product=$(trim_string "$host_product")
+	host_version=$(trim_string "$host_version")
+	if [ -n "$host_vendor" ] && [ -n "$host_product" ]; then
+		host_out="$host_vendor $host_product"
+	elif [ -n "$host_product" ]; then
+		host_out=$host_product
+	elif [ -n "$host_vendor" ]; then
+		host_out=$host_vendor
+	fi
+	if [ -n "$host_version" ] && [ "$host_version" != "$host_product" ]; then
+		if [ -n "$host_out" ]; then
+			host_out="$host_out ($host_version)"
+		else
+			host_out=$host_version
+		fi
+	fi
+	if [ -z "$host_out" ] && [ -r /proc/device-tree/model ] && command -v tr >/dev/null 2>&1; then
+		host_out=$(tr -d '\000' < /proc/device-tree/model 2>/dev/null)
+		host_out=$(trim_string "$host_out")
+	fi
+	if [ -z "$host_out" ]; then
+		host_out='Unknown'
+	fi
+	printf '%s' "$host_out"
+}
+
+get_arch() {
+	uname -m 2>/dev/null || printf 'Unknown'
+}
+
+get_init() {
+	init_name=
+	if [ -r /proc/1/comm ]; then
+		read -r init_name < /proc/1/comm
+	fi
+	init_name=$(trim_string "$init_name")
+	if [ -z "$init_name" ]; then
+		init_name='Unknown'
+	fi
+	printf '%s' "$init_name"
+}
+
+get_swap() {
+	swap_total=0
+	swap_free=0
+	if [ -r /proc/meminfo ]; then
+		while read -r key value rest; do
+			case "$key" in
+				SwapTotal:) swap_total=$value ;;
+				SwapFree:) swap_free=$value ;;
+			esac
+		done < /proc/meminfo
+	fi
+	case "$swap_total" in
+		''|*[!0-9]*)
+			printf 'Unknown'
+			return
+			;;
+	esac
+	if [ "$swap_total" -le 0 ]; then
+		printf 'None'
+		return
+	fi
+	case "$swap_free" in
+		''|*[!0-9]*) swap_free=0 ;;
+	esac
+	if [ "$swap_free" -gt "$swap_total" ]; then
+		swap_free=$swap_total
+	fi
+	swap_used=$((swap_total - swap_free))
+	swap_percent=$((swap_used * 100 / swap_total))
+	printf '%s / %s (%s%%)' "$(format_kib "$swap_used")" "$(format_kib "$swap_total")" "$swap_percent"
+}
+
+get_load() {
+	if [ -r /proc/loadavg ]; then
+		read -r load1 load5 load15 load_rest < /proc/loadavg
+		if [ -n "$load1" ] && [ -n "$load5" ] && [ -n "$load15" ]; then
+			printf '%s %s %s' "$load1" "$load5" "$load15"
+			return
+		fi
+	fi
+	printf 'Unknown'
+}
+
+get_processes() {
+	proc_count=0
+	for proc_dir in /proc/[0-9]*; do
+		if [ -d "$proc_dir" ]; then
+			proc_count=$((proc_count + 1))
+		fi
+	done
+	if [ "$proc_count" -gt 0 ]; then
+		printf '%s' "$proc_count"
+	else
+		printf 'Unknown'
+	fi
+}
+
+get_session() {
+	if [ -n "${XDG_SESSION_TYPE:-}" ]; then
+		printf '%s' "$XDG_SESSION_TYPE"
+	elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		printf 'wayland'
+	elif [ -n "${DISPLAY:-}" ]; then
+		printf 'x11'
+	elif [ -n "${XDG_SESSION_CLASS:-}" ]; then
+		printf '%s' "$XDG_SESSION_CLASS"
+	else
+		printf 'Unknown'
+	fi
+}
+
+get_locale() {
+	locale_val=${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}
+	if [ -z "$locale_val" ] && [ -r /etc/locale.conf ]; then
+		while IFS= read -r line; do
+			case "$line" in
+				LANG=*)
+					locale_val=${line#*=}
+					;;
+			esac
+		done < /etc/locale.conf
+	fi
+	locale_val=$(trim_string "$locale_val")
+	if [ -z "$locale_val" ]; then
+		locale_val='C'
+	fi
+	printf '%s' "$locale_val"
+}
+
+get_timezone() {
+	tz_val=${TZ:-}
+	tz_val=${tz_val#:}
+	if [ -z "$tz_val" ] && [ -r /etc/timezone ]; then
+		read -r tz_val < /etc/timezone
+	fi
+	if [ -z "$tz_val" ] && [ -L /etc/localtime ] && command -v readlink >/dev/null 2>&1; then
+		tz_val=$(readlink /etc/localtime 2>/dev/null)
+	fi
+	tz_val=$(trim_string "$tz_val")
+	if [ -z "$tz_val" ]; then
+		printf 'Unknown'
+		return
+	fi
+	case "$tz_val" in
+		*/zoneinfo/*)
+			tz_val=${tz_val#*zoneinfo/}
+			;;
+	esac
+	printf '%s' "$tz_val"
+}
+
+get_terminal() {
+	if [ -n "${TERM_PROGRAM:-}" ]; then
+		if [ -n "${TERM_PROGRAM_VERSION:-}" ]; then
+			printf '%s %s' "$TERM_PROGRAM" "$TERM_PROGRAM_VERSION"
+		else
+			printf '%s' "$TERM_PROGRAM"
+		fi
+	elif [ -n "${TERM:-}" ]; then
+		printf '%s' "$TERM"
+	elif [ -n "${COLORTERM:-}" ]; then
+		printf '%s' "$COLORTERM"
+	else
+		printf 'Unknown'
+	fi
+}
+
+get_cores() {
+	cores_logical=0
+	cores_per_socket=0
+	cores_sockets=0
+	cores_phys_ids=' '
+	if [ -r /proc/cpuinfo ]; then
+		while IFS= read -r line; do
+			case "$line" in
+				"processor"*:*)
+					cores_logical=$((cores_logical + 1))
+					;;
+				"cpu cores"*:*)
+					cores_val=${line#*:}
+					cores_val=$(trim_string "$cores_val")
+					case "$cores_val" in
+						''|*[!0-9]*) ;;
+						*)
+							if [ "$cores_per_socket" -eq 0 ]; then
+								cores_per_socket=$cores_val
+							fi
+							;;
+					esac
+					;;
+				"physical id"*:*)
+					cores_val=${line#*:}
+					cores_val=$(trim_string "$cores_val")
+					case "$cores_phys_ids" in
+						*" $cores_val "*)
+							;;
+						*)
+							cores_phys_ids="$cores_phys_ids$cores_val "
+							cores_sockets=$((cores_sockets + 1))
+							;;
+					esac
+					;;
+			esac
+		done < /proc/cpuinfo
+	fi
+	if [ "$cores_logical" -le 0 ]; then
+		printf 'Unknown'
+		return
+	fi
+	if [ "$cores_per_socket" -gt 0 ] && [ "$cores_sockets" -gt 0 ]; then
+		cores_physical=$((cores_per_socket * cores_sockets))
+		if [ "$cores_physical" -lt "$cores_logical" ]; then
+			printf '%s cores / %s threads' "$cores_physical" "$cores_logical"
+		elif [ "$cores_logical" -eq 1 ]; then
+			printf '1 core'
+		else
+			printf '%s cores' "$cores_logical"
+		fi
+	elif [ "$cores_logical" -eq 1 ]; then
+		printf '1 logical CPU'
+	else
+		printf '%s logical CPUs' "$cores_logical"
+	fi
+}
+
+get_battery() {
+	for bat_dir in /sys/class/power_supply/BAT* /sys/class/power_supply/battery*; do
+		[ -d "$bat_dir" ] || continue
+		bat_capacity=
+		bat_status=
+		if [ -r "$bat_dir/capacity" ]; then
+			read -r bat_capacity < "$bat_dir/capacity"
+		fi
+		if [ -r "$bat_dir/status" ]; then
+			read -r bat_status < "$bat_dir/status"
+		fi
+		bat_capacity=$(trim_string "$bat_capacity")
+		bat_status=$(trim_string "$bat_status")
+		if [ -n "$bat_capacity" ]; then
+			if [ -n "$bat_status" ]; then
+				printf '%s%% (%s)' "$bat_capacity" "$bat_status"
+			else
+				printf '%s%%' "$bat_capacity"
+			fi
+			return
+		fi
+	done
+	printf 'None'
+}
+
+get_ip() {
+	ip_addrs=
+	if command -v hostname >/dev/null 2>&1; then
+		ip_addrs=$(hostname -I 2>/dev/null)
+		ip_addrs=$(trim_string "$ip_addrs")
+	fi
+	if [ -z "$ip_addrs" ] && command -v ip >/dev/null 2>&1; then
+		ip_out=$(ip -o -4 addr show scope global 2>/dev/null)
+		if [ -n "$ip_out" ]; then
+			ip_addrs=$(printf '%s\n' "$ip_out" | while IFS= read -r line; do
+				case "$line" in
+					*" inet "*)
+						ip_rest=${line#* inet }
+						ip_addr=${ip_rest%% *}
+						ip_addr=${ip_addr%%/*}
+						if [ -n "$ip_addr" ]; then
+							if [ -n "$ip_first" ]; then
+								printf ' '
+							fi
+							ip_first=1
+							printf '%s' "$ip_addr"
+						fi
+						;;
+				esac
+			done)
+		fi
+	fi
+	if [ -z "$ip_addrs" ]; then
+		ip_addrs='Unknown'
+	fi
+	printf '%s' "$ip_addrs"
+}
+
+get_packages() {
+	pkg_count=
+	pkg_mgr=
+	if command -v dpkg-query >/dev/null 2>&1; then
+		pkg_count=$(dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | count_lines)
+		pkg_mgr=dpkg
+	elif command -v pacman >/dev/null 2>&1; then
+		pkg_count=$(pacman -Qq 2>/dev/null | count_lines)
+		pkg_mgr=pacman
+	elif command -v rpm >/dev/null 2>&1; then
+		pkg_count=$(rpm -qa 2>/dev/null | count_lines)
+		pkg_mgr=rpm
+	elif command -v apk >/dev/null 2>&1; then
+		pkg_count=$(apk info 2>/dev/null | count_lines)
+		pkg_mgr=apk
+	elif command -v xbps-query >/dev/null 2>&1; then
+		pkg_count=$(xbps-query -l 2>/dev/null | count_lines)
+		pkg_mgr=xbps
+	elif command -v pkg >/dev/null 2>&1; then
+		pkg_count=$(pkg info 2>/dev/null | count_lines)
+		pkg_mgr=pkg
+	elif command -v brew >/dev/null 2>&1; then
+		pkg_count=$(brew list --formula 2>/dev/null | count_lines)
+		pkg_mgr=brew
+	fi
+	case "$pkg_count" in
+		''|*[!0-9]*|0)
+			printf 'Unknown'
+			;;
+		*)
+			printf '%s (%s)' "$pkg_count" "$pkg_mgr"
+			;;
+	esac
+}
+
+get_temp() {
+	temp_max=
+	for temp_file in /sys/class/thermal/thermal_zone*/temp; do
+		[ -r "$temp_file" ] || continue
+		read -r temp_raw < "$temp_file"
+		case "$temp_raw" in
+			''|*[!0-9-]*) continue ;;
+		esac
+		if [ "$temp_raw" -gt 0 ]; then
+			if [ -z "$temp_max" ] || [ "$temp_raw" -gt "$temp_max" ]; then
+				temp_max=$temp_raw
+			fi
+		fi
+	done
+	if [ -n "$temp_max" ]; then
+		temp_c=$(((temp_max + 500) / 1000))
+		printf '%s°C' "$temp_c"
+	else
+		printf 'Unknown'
+	fi
+}
+
+emit_field() {
+	case "$1" in
+		[Oo][Ss])
+			add_line "OS" "$os_pretty"
+			;;
+		[Kk][Ee][Rr][Nn][Ee][Ll])
+			add_line "Kernel" "$(get_kernel)"
+			;;
+		[Uu][Pp][Tt][Ii][Mm][Ee])
+			add_line "Uptime" "$(get_uptime)"
+			;;
+		[Ss][Hh][Ee][Ll][Ll])
+			add_line "Shell" "$(get_shell)"
+			;;
+		[Rr][Aa][Mm])
+			add_line "RAM" "$(get_ram)"
+			;;
+		[Ss][Tt][Oo][Rr][Aa][Gg][Ee])
+			add_line "Storage" "$(get_storage)"
+			;;
+		[Dd][Ee][Ss][Kk][Tt][Oo][Pp])
+			add_line "Desktop" "$(get_desktop)"
+			;;
+		[Cc][Pp][Uu])
+			add_line "CPU" "$(get_cpu)"
+			;;
+		[Gg][Pp][Uu])
+			add_line "GPU" "$(get_gpu)"
+			;;
+		[Ww][Mm])
+			add_line "WM" "$(get_wm)"
+			;;
+		[Dd][Ii][Ss][Pp][Ll][Aa][Yy])
+			add_line "Display" "$(get_display)"
+			;;
+		[Hh][Oo][Ss][Tt])
+			add_line "Host" "$(get_host)"
+			;;
+		[Aa][Rr][Cc][Hh])
+			add_line "Arch" "$(get_arch)"
+			;;
+		[Ii][Nn][Ii][Tt])
+			add_line "Init" "$(get_init)"
+			;;
+		[Ss][Ee][Ss][Ss][Ii][Oo][Nn])
+			add_line "Session" "$(get_session)"
+			;;
+		[Tt][Ee][Rr][Mm][Ii][Nn][Aa][Ll])
+			add_line "Terminal" "$(get_terminal)"
+			;;
+		[Cc][Oo][Rr][Ee][Ss])
+			add_line "Cores" "$(get_cores)"
+			;;
+		[Pp][Aa][Cc][Kk][Aa][Gg][Ee][Ss])
+			add_line "Packages" "$(get_packages)"
+			;;
+		[Ss][Ww][Aa][Pp])
+			add_line "Swap" "$(get_swap)"
+			;;
+		[Ll][Oo][Aa][Dd])
+			add_line "Load" "$(get_load)"
+			;;
+		[Pp][Rr][Oo][Cc][Ee][Ss][Ss][Ee][Ss])
+			add_line "Processes" "$(get_processes)"
+			;;
+		[Ll][Oo][Cc][Aa][Ll][Ee])
+			add_line "Locale" "$(get_locale)"
+			;;
+		[Tt][Ii][Mm][Ee][Zz][Oo][Nn][Ee])
+			add_line "Timezone" "$(get_timezone)"
+			;;
+		[Ii][Pp])
+			add_line "IP" "$(get_ip)"
+			;;
+		[Bb][Aa][Tt][Tt][Ee][Rr][Yy])
+			add_line "Battery" "$(get_battery)"
+			;;
+		[Tt][Ee][Mm][Pp])
+			add_line "Temp" "$(get_temp)"
+			;;
+	esac
+}
+
 add_line() {
-	padded_label=$(printf '%-8s' "$1")
+	padded_label=$(printf "%-${label_width}s" "$1")
 	info_lines="${info_lines}${c_label}${padded_label}${c_reset}: $2${NL}"
 }
 
@@ -1191,6 +1832,54 @@ print_logo() {
 }
 
 main() {
+	resolve_config
+
+	if [ -n "${SEPIFETCH_LOGO:-}" ]; then
+		logo_override=$SEPIFETCH_LOGO
+	elif [ -n "${LOGO:-}" ]; then
+		logo_override=$LOGO
+	fi
+	if [ -n "$cli_show_logo" ]; then
+		show_logo=$cli_show_logo
+	fi
+	if [ -n "$cli_show_all" ]; then
+		show_all=$cli_show_all
+	fi
+	if [ -n "$cli_use_color" ]; then
+		use_color=$cli_use_color
+	fi
+	if [ "$cli_logo_override_set" -eq 1 ]; then
+		logo_override=$cli_logo_override
+	fi
+	if [ "$cli_fields_set" -eq 1 ]; then
+		fields=$cli_fields
+	fi
+	if [ "$cli_separator_set" -eq 1 ]; then
+		separator=$cli_separator
+	fi
+	if [ "$cli_label_width_set" -eq 1 ]; then
+		label_width=$cli_label_width
+	fi
+
+	case "$label_width" in
+		''|*[!0-9]*|0)
+			label_width=10
+			;;
+	esac
+	if [ "$label_width" -gt 64 ]; then
+		label_width=64
+	fi
+	if [ "$show_logo" != 1 ]; then
+		show_logo=0
+	fi
+	if [ "$show_all" != 1 ]; then
+		show_all=0
+	fi
+	if [ "$use_color" != 1 ]; then
+		use_color=0
+	fi
+	setup_colors
+
 	os_pretty=$(get_os)
 	distro_ids=$(get_distro_id)
 	os_id=${distro_ids%% *}
@@ -1209,27 +1898,42 @@ main() {
 		host_line=$host_part
 	fi
 
-	info_lines=
-	add_line "OS" "$os_pretty"
-	add_line "Kernel" "$(get_kernel)"
-	add_line "Uptime" "$(get_uptime)"
-	add_line "Shell" "$(get_shell)"
-	add_line "RAM" "$(get_ram)"
-	add_line "Storage" "$(get_storage)"
-	add_line "Desktop" "$(get_desktop)"
-	add_line "CPU" "$(get_cpu)"
-	add_line "GPU" "$(get_gpu)"
+	active_fields=$fields
 	if [ "$show_all" -eq 1 ]; then
-		add_line "WM" "$(get_wm)"
-		add_line "Display" "$(get_display)"
+		active_fields="$fields $all_fields"
 	fi
+	info_lines=
+	fields_remaining=$active_fields
+	while [ -n "$fields_remaining" ]; do
+		fields_remaining=$(trim_string "$fields_remaining")
+		if [ -z "$fields_remaining" ]; then
+			break
+		fi
+		case "$fields_remaining" in
+			*' '*)
+				field=${fields_remaining%% *}
+				fields_remaining=${fields_remaining#* }
+				;;
+			*"$TAB"*)
+				field=${fields_remaining%%"$TAB"*}
+				fields_remaining=${fields_remaining#*"$TAB"}
+				;;
+			*)
+				field=$fields_remaining
+				fields_remaining=
+				;;
+		esac
+		emit_field "$field"
+	done
 
 	if [ "$show_logo" -eq 1 ]; then
 		print_logo "$logo_name"
 		printf '\n'
 	fi
 	printf '%s%s%s\n' "$c_host" "$host_line" "$c_reset"
-	printf '%s\n' '----------------------------------------'
+	if [ -n "$separator" ]; then
+		printf '%s\n' "$separator"
+	fi
 	printf '%s' "$info_lines"
 }
 

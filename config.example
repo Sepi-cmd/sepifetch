@@ -1,0 +1,38 @@
+# sepifetch configuration
+#
+# Copy to:
+#   ~/.config/sepifetch/config
+# or:
+#   $XDG_CONFIG_HOME/sepifetch/config
+#
+# A different file can be selected with:
+#   ./fetch.sh --config /path/to/config
+# or:
+#   SEPIFETCH_CONFIG=/path/to/config ./fetch.sh
+
+# Show the ASCII logo (on/off)
+logo = on
+
+# Force a specific ufetch logo; leave empty for automatic detection
+logo_name =
+
+# Show extra fields by default (same as --all)
+all = off
+
+# Enable ANSI colors (on/off); NO_COLOR is still respected
+color = on
+
+# Line printed under the username/hostname; set to "" to hide it
+separator = ----------------------------------------
+
+# Width of the field label column (1-64)
+label_width = 10
+
+# Fields shown by default (whitespace-separated)
+# Available: OS Kernel Uptime Shell RAM Storage Desktop CPU GPU WM Display
+#            Host Arch Init Session Terminal Cores Packages Swap Load
+#            Processes Locale Timezone IP Battery Temp
+fields = OS Kernel Uptime Shell RAM Storage Desktop CPU GPU
+
+# Extra fields appended when --all is used (or all = on)
+all_fields = WM Display Host Arch Init Session Terminal Cores Packages Swap Load Processes Locale Timezone IP Battery Temp
