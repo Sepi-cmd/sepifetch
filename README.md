@@ -2,9 +2,12 @@
 
 A minimal, zero-dependency system information fetch utility written in pure POSIX shell.
 
-It reads system information directly from `/proc`, `/sys` and POSIX-standard commands, and
-uses ASCII logos imported from [ufetch](https://gitlab.com/jschx/ufetch) (MIT licensed, see
-`LICENSE-ufetch`). It runs as a normal user and does not require root.
+It runs on Linux using `/proc` and `/sys`, and on FreeBSD, OpenBSD and NetBSD using
+standard base-system tools such as `sysctl`, `uname`, `ifconfig`, `ps`,
+`swapinfo`/`swapctl` and `vmstat`. Optional helpers like `lspci`, `xrandr` and package
+manager queries are used when present. It uses ASCII logos imported from
+[ufetch](https://gitlab.com/jschx/ufetch) (MIT licensed, see `LICENSE-ufetch`). It runs as
+a normal user and does not require root.
 
 ## Features
 
@@ -101,11 +104,28 @@ Comments start with `#`, values may be quoted, and boolean options accept `on/of
 
 ## Requirements
 
-- Linux with a POSIX `sh` (dash, busybox sh, bash in POSIX mode, etc.)
-- `/proc` and `/sys`
+- A POSIX `sh` (dash, busybox sh, bash in POSIX mode, or the BSD `/bin/sh`)
+- Linux: `/proc` and `/sys`
+- FreeBSD: base `sysctl`, `uname`, `ps`, `swapinfo`, `diskinfo`, `acpiconf`, `ifconfig`
+  (optional `pciconf` for GPU detection)
+- OpenBSD: base `sysctl`, `uname`, `ps`, `swapctl`, `vmstat`, `apm`, `ifconfig`
+- NetBSD: base `sysctl`, `uname`, `ps`, `swapctl`, `vmstat`, `envstat`, `ifconfig`
 - Optional: `lspci`, `nvidia-smi` or `glxinfo` for GPU detection, `xrandr` for display
   refresh rate, `lsblk` as a storage fallback, and a package manager query command
-  (`dpkg-query`, `pacman`, `rpm`, `apk`, `xbps-query`, `pkg` or `brew`) for package counts
+  (`dpkg-query`, `pacman`, `rpm`, `apk`, `xbps-query`, `pkg`, `pkg_info`, `pkgin` or
+  `brew`) for package counts
+
+Missing hardware or tools simply fall back to `Unknown`/`None`; for example, battery and
+temperature fields are reported as `None`/`Unknown` on desktops or VMs without sensors.
+
+## BSD notes
+
+- Supported BSDs: FreeBSD, OpenBSD and NetBSD (DragonFly BSD best-effort).
+- Memory, swap, load, CPU, init, host model, storage, IP addresses, battery, temperature,
+  GPU (`pciconf` on FreeBSD) and package counts have BSD-specific backends.
+- Linux uses the `/proc` and `/sys` code path; BSD detection is based on `uname -s`.
+- The prebuilt `sepifetch` binary on the `shellc-binary` branch is Linux x86-64 only.
+  On BSD, run `./fetch.sh` directly or rebuild the shellc wrapper on that platform.
 
 ## Example
 

@@ -1,8 +1,11 @@
 #!/bin/sh
 # sepifetch - minimal POSIX shell system information fetch utility
 #
-# Zero-dependency: only the POSIX shell, /proc and /sys are required.
+# Zero-dependency: only the POSIX shell is required. Linux support uses /proc and /sys;
+# BSD support uses standard base-system tools (sysctl, uname, ifconfig, swapinfo/swapctl).
 # Optional standard tools (uname, lspci, xrandr, lsblk) are used when present.
+#
+# Supported systems: Linux, FreeBSD, OpenBSD, NetBSD (and DragonFly BSD partially).
 #
 # ASCII logos are taken from ufetch (https://gitlab.com/jschx/ufetch)
 # by J Schillinger, MIT licensed. See ufetch/LICENSE.
@@ -11,6 +14,8 @@ NL='
 '
 TAB=$(printf '\t')
 ESC=$(printf '\033')
+uname_s=
+is_bsd=0
 
 show_logo=1
 show_all=0
@@ -347,6 +352,377 @@ format_sectors() {
 	fi
 }
 
+bsd_ram_info() {
+	ram_pagesize=
+	ram_physmem=
+	ram_free_pages=0
+	ram_inactive_pages=0
+	ram_cache_pages=0
+	ram_total_kib=
+	ram_avail_kib=
+
+	if command -v sysctl >/dev/null 2>&1; then
+		ram_pagesize=$(sysctl -n hw.pagesize 2>/dev/null)
+		ram_physmem=$(sysctl -n hw.physmem64 2>/dev/null)
+		if [ -z "$ram_physmem" ]; then
+			ram_physmem=$(sysctl -n hw.physmem 2>/dev/null)
+		fi
+		ram_free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null)
+		ram_inactive_pages=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null)
+		ram_cache_pages=$(sysctl -n vm.stats.vm.v_cache_count 2>/dev/null)
+	fi
+
+	case "$ram_pagesize" in
+		''|*[!0-9]*|0) ram_pagesize=4096 ;;
+	esac
+	case "$ram_physmem" in
+		''|*[!0-9]*) ram_physmem= ;;
+	esac
+	case "$ram_free_pages" in
+		''|*[!0-9]*) ram_free_pages=0 ;;
+	esac
+	case "$ram_inactive_pages" in
+		''|*[!0-9]*) ram_inactive_pages=0 ;;
+	esac
+	case "$ram_cache_pages" in
+		''|*[!0-9]*) ram_cache_pages=0 ;;
+	esac
+
+	if [ -n "$ram_physmem" ]; then
+		ram_total_kib=$((ram_physmem / 1024))
+	fi
+	if [ "$ram_free_pages" -gt 0 ] || [ "$ram_inactive_pages" -gt 0 ] || [ "$ram_cache_pages" -gt 0 ]; then
+		ram_avail_pages=$((ram_free_pages + ram_inactive_pages + ram_cache_pages))
+		ram_avail_kib=$((ram_avail_pages * ram_pagesize / 1024))
+	fi
+
+	if { [ -z "$ram_total_kib" ] || [ -z "$ram_avail_kib" ]; } && command -v vmstat >/dev/null 2>&1; then
+		ram_vmstat=$(vmstat -s 2>/dev/null)
+		if [ -n "$ram_vmstat" ]; then
+			ram_vm_total=$(printf '%s\n' "$ram_vmstat" | while IFS= read -r line; do
+				set -- $line
+				if [ "${2:-}" = "pages" ] && [ "${3:-}" = "managed" ]; then
+					printf '%s' "${1:-}"
+					break
+				fi
+			done)
+			ram_vm_free=$(printf '%s\n' "$ram_vmstat" | while IFS= read -r line; do
+				set -- $line
+				if [ "${2:-}" = "pages" ] && [ "${3:-}" = "free" ]; then
+					printf '%s' "${1:-}"
+					break
+				fi
+			done)
+			case "$ram_vm_total" in
+				''|*[!0-9]*) ;;
+				*)
+					if [ -z "$ram_total_kib" ]; then
+						ram_total_kib=$((ram_vm_total * ram_pagesize / 1024))
+					fi
+					;;
+			esac
+			case "$ram_vm_free" in
+				''|*[!0-9]*) ;;
+				*)
+					if [ -z "$ram_avail_kib" ]; then
+						ram_avail_kib=$((ram_vm_free * ram_pagesize / 1024))
+					fi
+					;;
+			esac
+		fi
+	fi
+
+	case "$ram_total_kib" in
+		''|*[!0-9]*|0)
+			return
+			;;
+	esac
+	case "$ram_avail_kib" in
+		''|*[!0-9]*) return ;;
+	esac
+	if [ "$ram_avail_kib" -gt "$ram_total_kib" ]; then
+		ram_avail_kib=$ram_total_kib
+	fi
+	printf '%s %s' "$ram_total_kib" "$ram_avail_kib"
+}
+
+bsd_swap_info() {
+	swap_found=0
+	swap_total=0
+	swap_used=0
+	swap_totals=
+
+	if command -v swapinfo >/dev/null 2>&1; then
+		swap_out=$(swapinfo -k 2>/dev/null)
+		if [ -n "$swap_out" ]; then
+			swap_found=1
+			swap_totals=$(printf '%s\n' "$swap_out" | {
+				sw_sum_total=0
+				sw_sum_used=0
+				while IFS= read -r line; do
+					set -- $line
+					case "${2:-}" in
+						''|*[!0-9]*) continue ;;
+					esac
+					case "${3:-}" in
+						''|*[!0-9]*) continue ;;
+					esac
+					sw_sum_total=$((sw_sum_total + $2))
+					sw_sum_used=$((sw_sum_used + $3))
+				done
+				printf '%s %s' "$sw_sum_total" "$sw_sum_used"
+			})
+			swap_total=${swap_totals%% *}
+			swap_used=${swap_totals#* }
+		fi
+	fi
+
+	if [ "$swap_found" -eq 0 ] && command -v swapctl >/dev/null 2>&1; then
+		swap_scale=1
+		swap_out=$(swapctl -l -k 2>/dev/null)
+		if [ -z "$swap_out" ]; then
+			swap_out=$(swapctl -l 2>/dev/null)
+		fi
+		if [ -n "$swap_out" ]; then
+			swap_found=1
+			case "$swap_out" in
+				*"512-blocks"*) swap_scale=2 ;;
+			esac
+			swap_totals=$(printf '%s\n' "$swap_out" | {
+				sw_sum_total=0
+				sw_sum_used=0
+				while IFS= read -r line; do
+					set -- $line
+					case "${2:-}" in
+						''|*[!0-9]*) continue ;;
+					esac
+					case "${3:-}" in
+						''|*[!0-9]*) continue ;;
+					esac
+					sw_sum_total=$((sw_sum_total + $2 * swap_scale))
+					sw_sum_used=$((sw_sum_used + $3 * swap_scale))
+				done
+				printf '%s %s' "$sw_sum_total" "$sw_sum_used"
+			})
+			swap_total=${swap_totals%% *}
+			swap_used=${swap_totals#* }
+		fi
+	fi
+
+	if [ "$swap_found" -eq 1 ]; then
+		printf '%s %s' "$swap_total" "$swap_used"
+	fi
+}
+
+bsd_storage_info() {
+	bs_out=
+	if [ "$uname_s" = "FreeBSD" ] && command -v sysctl >/dev/null 2>&1 && command -v diskinfo >/dev/null 2>&1; then
+		bs_disks=$(sysctl -n kern.disks 2>/dev/null)
+		for bs_dev in $bs_disks; do
+			case "$bs_dev" in
+				cd*|acd*|fd*|md*|zram*|loop*)
+					continue
+					;;
+			esac
+			bs_bytes=$(diskinfo -v "$bs_dev" 2>/dev/null | while IFS= read -r line; do
+				case "$line" in
+					*"# mediasize in bytes"*)
+						bs_val=${line%%#*}
+						bs_val=$(trim_string "$bs_val")
+						printf '%s' "$bs_val"
+						break
+						;;
+				esac
+			done)
+			case "$bs_bytes" in
+				''|*[!0-9]*) continue ;;
+			esac
+			if [ "$bs_bytes" -gt 0 ]; then
+				bs_secs=$((bs_bytes / 512))
+				bs_entry="$bs_dev $(format_sectors "$bs_secs")"
+				if [ -z "$bs_out" ]; then
+					bs_out=$bs_entry
+				else
+					bs_out="$bs_out, $bs_entry"
+				fi
+			fi
+		done
+	fi
+
+	if [ -z "$bs_out" ] && command -v df >/dev/null 2>&1; then
+		bs_df=$(df -kP 2>/dev/null)
+		if [ -n "$bs_df" ]; then
+			bs_out=$(printf '%s\n' "$bs_df" | {
+				bs_first=
+				bs_seen=' '
+				while IFS= read -r line; do
+					case "$line" in
+						''|' '*|Filesystem*) continue ;;
+					esac
+					set -- $line
+					bs_fs=${1:-}
+					bs_blocks=${2:-}
+					case "$bs_fs" in
+						devfs|procfs|tmpfs|fdescfs|linprocfs|linsysfs|sysfs|nullfs|objfs|cd9660|none)
+							continue
+							;;
+						/dev/*)
+							bs_name=${bs_fs#/dev/}
+							;;
+						/*)
+							continue
+							;;
+						*)
+							bs_name=$bs_fs
+							;;
+					esac
+					case "$bs_name" in
+						''|devfs|procfs|tmpfs|fdescfs|linprocfs|linsysfs|sysfs|nullfs|objfs|cd9660)
+							continue
+							;;
+					esac
+					case "$bs_seen" in
+						*" $bs_name "*) continue ;;
+					esac
+					case "$bs_blocks" in
+						''|*[!0-9]*) continue ;;
+					esac
+					if [ "$bs_blocks" -le 0 ]; then
+						continue
+					fi
+					bs_seen="$bs_seen$bs_name "
+					bs_secs=$((bs_blocks * 2))
+					bs_entry="$bs_name $(format_sectors "$bs_secs")"
+					if [ -n "$bs_first" ]; then
+						printf ', '
+					fi
+					printf '%s' "$bs_entry"
+					bs_first=1
+				done
+			})
+		fi
+	fi
+	printf '%s' "$bs_out"
+}
+
+normalize_temp() {
+	nt_val=$1
+	nt_val=$(trim_string "$nt_val")
+	nt_val=${nt_val%%C}
+	nt_val=${nt_val%% *}
+	case "$nt_val" in
+		''|*[!0-9.-]*) return ;;
+	esac
+	nt_whole=${nt_val%%.*}
+	case "$nt_whole" in
+		''|*[!0-9-]*) return ;;
+	esac
+	case "$nt_val" in
+		*.*)
+			nt_frac=${nt_val#*.}
+			case "$nt_frac" in
+				[5-9]*)
+					if [ "$nt_whole" -ge 0 ]; then
+						nt_whole=$((nt_whole + 1))
+					else
+						nt_whole=$((nt_whole - 1))
+					fi
+					;;
+			esac
+			;;
+	esac
+	printf '%s' "$nt_whole"
+}
+
+bsd_temp_info() {
+	bt_val=
+
+	if command -v sysctl >/dev/null 2>&1; then
+		for bt_key in dev.cpu.0.temperature hw.acpi.thermal.tz0.temperature; do
+			bt_raw=$(sysctl -n "$bt_key" 2>/dev/null)
+			if [ -n "$bt_raw" ]; then
+				bt_val=$(normalize_temp "$bt_raw")
+				if [ -n "$bt_val" ]; then
+					printf '%s' "$bt_val"
+					return
+				fi
+			fi
+		done
+
+		bt_sensors=$(sysctl hw.sensors 2>/dev/null)
+		if [ -n "$bt_sensors" ]; then
+			bt_val=$(printf '%s\n' "$bt_sensors" | while IFS= read -r line; do
+				case "$line" in
+					*temp*degC*|*temp*C*)
+						bt_raw=${line#*=}
+						bt_raw=${bt_raw%% *}
+						bt_v=$(normalize_temp "$bt_raw")
+						if [ -n "$bt_v" ]; then
+							printf '%s' "$bt_v"
+							break
+						fi
+						;;
+				esac
+			done)
+			if [ -n "$bt_val" ]; then
+				printf '%s' "$bt_val"
+				return
+			fi
+		fi
+	fi
+
+	if command -v envstat >/dev/null 2>&1; then
+		bt_env=$(envstat 2>/dev/null)
+		if [ -n "$bt_env" ]; then
+			bt_val=$(printf '%s\n' "$bt_env" | while IFS= read -r line; do
+				case "$line" in
+					*temperature*|*temp*)
+						case "$line" in
+							*degC*|*C*)
+								bt_raw=${line##*:}
+								bt_raw=$(trim_string "$bt_raw")
+								bt_raw=${bt_raw%% *}
+								bt_v=$(normalize_temp "$bt_raw")
+								if [ -n "$bt_v" ]; then
+									printf '%s' "$bt_v"
+									break
+								fi
+								;;
+						esac
+						;;
+				esac
+			done)
+			if [ -n "$bt_val" ]; then
+				printf '%s' "$bt_val"
+				return
+			fi
+		fi
+	fi
+
+	if command -v acpi >/dev/null 2>&1; then
+		bt_acpi=$(acpi -t 2>/dev/null)
+		if [ -n "$bt_acpi" ]; then
+			bt_val=$(printf '%s\n' "$bt_acpi" | while IFS= read -r line; do
+				case "$line" in
+					*,*)
+						bt_raw=${line##*, }
+						bt_raw=${bt_raw%% *}
+						bt_v=$(normalize_temp "$bt_raw")
+						if [ -n "$bt_v" ]; then
+							printf '%s' "$bt_v"
+							break
+						fi
+						;;
+				esac
+			done)
+			if [ -n "$bt_val" ]; then
+				printf '%s' "$bt_val"
+				return
+			fi
+		fi
+	fi
+}
+
 get_os() {
 	PRETTY_NAME=
 	NAME=
@@ -355,14 +731,16 @@ get_os() {
 		. /etc/os-release
 		if [ -n "${PRETTY_NAME:-}" ]; then
 			printf '%s' "$PRETTY_NAME"
-		elif [ -n "${NAME:-}" ]; then
+			return
+		fi
+		if [ -n "${NAME:-}" ]; then
 			if [ -n "${VERSION:-}" ]; then
 				printf '%s %s' "$NAME" "$VERSION"
 			else
 				printf '%s' "$NAME"
 			fi
+			return
 		fi
-		return
 	fi
 	if [ -r /etc/lsb-release ]; then
 		DISTRIB_DESCRIPTION=
@@ -378,6 +756,26 @@ get_os() {
 			return
 		fi
 	fi
+	case "$uname_s" in
+		FreeBSD)
+			if command -v freebsd-version >/dev/null 2>&1; then
+				os_ver=$(freebsd-version -u 2>/dev/null)
+				if [ -z "$os_ver" ]; then
+					os_ver=$(freebsd-version 2>/dev/null)
+				fi
+				if [ -n "$os_ver" ]; then
+					printf 'FreeBSD %s' "$os_ver"
+					return
+				fi
+			fi
+			printf 'FreeBSD %s' "$(uname -r 2>/dev/null)"
+			return
+			;;
+		NetBSD|OpenBSD|DragonFly)
+			printf '%s %s' "$uname_s" "$(uname -r 2>/dev/null)"
+			return
+			;;
+	esac
 	uname -s 2>/dev/null || printf 'Unknown'
 }
 
@@ -527,10 +925,85 @@ get_kernel() {
 get_uptime() {
 	up=
 	rest=
-	if [ -r /proc/uptime ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/uptime ]; then
 		read -r up rest < /proc/uptime
 	fi
 	up=${up%%.*}
+	case "$up" in
+		''|*[!0-9]*)
+			up=
+			boot_raw=
+			boot_time=
+			if command -v sysctl >/dev/null 2>&1; then
+				boot_raw=$(sysctl -n kern.boottime 2>/dev/null)
+				case "$boot_raw" in
+					*"sec = "*)
+						boot_rest=${boot_raw#*sec = }
+						boot_time=${boot_rest%%,*}
+						boot_time=${boot_time%% *}
+						;;
+					*)
+						boot_time=${boot_raw%% *}
+						;;
+				esac
+			fi
+			case "$boot_time" in
+				''|*[!0-9]*) ;;
+				*)
+					now=$(date +%s 2>/dev/null)
+					case "$now" in
+						''|*[!0-9]*) ;;
+						*)
+							if [ "$now" -ge "$boot_time" ]; then
+								up=$((now - boot_time))
+							fi
+							;;
+					esac
+					;;
+			esac
+			if [ -z "$up" ] && command -v uptime >/dev/null 2>&1; then
+				up_raw=$(uptime 2>/dev/null)
+				case "$up_raw" in
+					*" up "*)
+						up_rest=${up_raw#* up }
+						up_rest=$(printf '%s' "$up_rest" | tr ',' ' ')
+						up_days=0
+						up_hours=0
+						up_minutes=0
+						up_prev=
+						set -- $up_rest
+						while [ $# -gt 0 ]; do
+							case "$1" in
+								day|days)
+									up_days=${up_prev:-0}
+									;;
+								*:*)
+									up_hours=${1%%:*}
+									up_minutes=${1#*:}
+									;;
+								min|mins|minute|minutes)
+									up_minutes=${up_prev:-0}
+									;;
+								user|users|load|loads|average:|averages:)
+									break
+									;;
+								*)
+									up_prev=$1
+									;;
+							esac
+							shift
+						done
+						case "$up_days$up_hours$up_minutes" in
+							''|*[!0-9]*) ;;
+							*)
+								up=$((up_days * 86400 + up_hours * 3600 + up_minutes * 60))
+								;;
+						esac
+						;;
+				esac
+			fi
+			;;
+	esac
 	case "$up" in
 		''|*[!0-9]*)
 			printf 'Unknown'
@@ -581,12 +1054,21 @@ get_shell() {
 		printf '%s' "${sh_path##*/}"
 		return
 	fi
-	if [ -r "/proc/$$/comm" ]; then
+	if [ -z "$sh_path" ] && [ "$is_bsd" -eq 0 ] && [ -r "/proc/$$/comm" ]; then
 		if read -r sh_name < "/proc/$$/comm"; then
 			if [ -n "$sh_name" ]; then
 				printf '%s' "$sh_name"
 				return
 			fi
+		fi
+	fi
+	if command -v ps >/dev/null 2>&1; then
+		sh_name=$(ps -p $$ -o comm= 2>/dev/null)
+		sh_name=${sh_name##*/}
+		sh_name=$(trim_string "$sh_name")
+		if [ -n "$sh_name" ]; then
+			printf '%s' "$sh_name"
+			return
 		fi
 	fi
 	printf 'sh'
@@ -598,7 +1080,8 @@ get_ram() {
 	free=0
 	buffers=0
 	cached=0
-	if [ -r /proc/meminfo ]; then
+	ram_from_bsd=0
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/meminfo ]; then
 		while read -r key value rest; do
 			case "$key" in
 				MemTotal:) total=$value ;;
@@ -610,19 +1093,28 @@ get_ram() {
 		done < /proc/meminfo
 	fi
 	case "$total" in
-		''|*[!0-9]*)
+		''|*[!0-9]*) total=0 ;;
+	esac
+	if [ "$total" -le 0 ]; then
+		bsd_ram=$(bsd_ram_info)
+		if [ -z "$bsd_ram" ]; then
+			printf 'Unknown'
+			return
+		fi
+		total=${bsd_ram%% *}
+		available=${bsd_ram#* }
+		ram_from_bsd=1
+	fi
+	case "$total" in
+		''|*[!0-9]*|0)
 			printf 'Unknown'
 			return
 			;;
 	esac
-	if [ "$total" -le 0 ]; then
-		printf 'Unknown'
-		return
-	fi
 	case "$available" in
 		''|*[!0-9]*) available=0 ;;
 	esac
-	if [ "$available" -eq 0 ]; then
+	if [ "$available" -eq 0 ] && [ "$ram_from_bsd" -eq 0 ]; then
 		available=$((free + buffers + cached))
 	fi
 	if [ "$available" -gt "$total" ]; then
@@ -637,7 +1129,7 @@ get_ram() {
 
 get_storage() {
 	out=
-	if [ -d /sys/block ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -d /sys/block ]; then
 		for dev in /sys/block/*; do
 			[ -e "$dev" ] || continue
 			name=${dev##*/}
@@ -706,6 +1198,9 @@ get_storage() {
 		fi
 	fi
 	if [ -z "$out" ]; then
+		out=$(bsd_storage_info)
+	fi
+	if [ -z "$out" ]; then
 		out='Unknown'
 	fi
 	printf '%s' "$out"
@@ -728,7 +1223,7 @@ get_desktop() {
 get_cpu() {
 	model=
 	hardware=
-	if [ -r /proc/cpuinfo ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/cpuinfo ]; then
 		while IFS= read -r line; do
 			case "$line" in
 				"model name"*:*|"Model"*:*|"cpu model"*:*|"Processor"*:*)
@@ -746,6 +1241,14 @@ get_cpu() {
 	fi
 	if [ -z "$model" ]; then
 		model=$hardware
+	fi
+	if [ -z "$model" ] && command -v sysctl >/dev/null 2>&1; then
+		for cpu_key in hw.model machdep.cpu.brand_string machdep.cpu_brand; do
+			model=$(sysctl -n "$cpu_key" 2>/dev/null)
+			if [ -n "$model" ]; then
+				break
+			fi
+		done
 	fi
 	if [ -z "$model" ]; then
 		model=$(uname -p 2>/dev/null)
@@ -793,6 +1296,58 @@ get_gpu() {
 					;;
 			esac
 		done)
+	fi
+	if [ -z "$gpu" ] && command -v pciconf >/dev/null 2>&1; then
+		pciconf_out=$(pciconf -lv 2>/dev/null)
+		if [ -n "$pciconf_out" ]; then
+			gpu=$(printf '%s\n' "$pciconf_out" | {
+				pci_vendor=
+				pci_device=
+				while IFS= read -r line; do
+					case "$line" in
+						*@pci*|*@*:*)
+							pci_vendor=
+							pci_device=
+							;;
+						*"vendor"*"="*)
+							pci_val=${line#*=}
+							pci_val=$(trim_string "$pci_val")
+							case "$pci_val" in
+								\'*\') pci_val=${pci_val#\'}; pci_val=${pci_val%\'} ;;
+							esac
+							pci_vendor=$pci_val
+							;;
+						*"device"*"="*)
+							pci_val=${line#*=}
+							pci_val=$(trim_string "$pci_val")
+							case "$pci_val" in
+								\'*\') pci_val=${pci_val#\'}; pci_val=${pci_val%\'} ;;
+							esac
+							pci_device=$pci_val
+							;;
+						*"class"*"="*)
+							pci_val=${line#*=}
+							pci_val=$(trim_string "$pci_val")
+							case "$pci_val" in
+								\'*\') pci_val=${pci_val#\'}; pci_val=${pci_val%\'} ;;
+							esac
+							case "$pci_val" in
+								display*|Display*|VGA*|[Vv]ideo*)
+									if [ -n "$pci_vendor" ] && [ -n "$pci_device" ]; then
+										printf '%s %s' "$pci_vendor" "$pci_device"
+									elif [ -n "$pci_device" ]; then
+										printf '%s' "$pci_device"
+									elif [ -n "$pci_vendor" ]; then
+										printf '%s' "$pci_vendor"
+									fi
+									break
+									;;
+							esac
+							;;
+					esac
+				done
+			})
+		fi
 	fi
 	if [ -z "$gpu" ]; then
 		gpu='Unknown'
@@ -865,7 +1420,7 @@ get_display() {
 			done)
 		fi
 	fi
-	if [ -z "$res" ]; then
+	if [ -z "$res" ] && [ "$is_bsd" -eq 0 ]; then
 		for modefile in /sys/class/drm/card*-*/modes; do
 			[ -r "$modefile" ] || continue
 			read -r res < "$modefile"
@@ -893,6 +1448,27 @@ get_host() {
 	fi
 	if [ -r /sys/class/dmi/id/product_version ]; then
 		read -r host_version < /sys/class/dmi/id/product_version
+	fi
+	if [ -z "$host_vendor" ] && [ -z "$host_product" ] && [ -z "$host_version" ]; then
+		if command -v kenv >/dev/null 2>&1; then
+			host_vendor=$(kenv -q smbios.system.maker 2>/dev/null)
+			host_product=$(kenv -q smbios.system.product 2>/dev/null)
+			host_version=$(kenv -q smbios.system.version 2>/dev/null)
+		fi
+		if [ -z "$host_vendor" ] && [ -z "$host_product" ] && [ -z "$host_version" ] && command -v sysctl >/dev/null 2>&1; then
+			host_vendor=$(sysctl -n hw.vendor 2>/dev/null)
+			if [ -z "$host_vendor" ]; then
+				host_vendor=$(sysctl -n machdep.dmi.system-vendor 2>/dev/null)
+			fi
+			host_product=$(sysctl -n hw.product 2>/dev/null)
+			if [ -z "$host_product" ]; then
+				host_product=$(sysctl -n machdep.dmi.system-product 2>/dev/null)
+			fi
+			host_version=$(sysctl -n hw.version 2>/dev/null)
+			if [ -z "$host_version" ]; then
+				host_version=$(sysctl -n machdep.dmi.system-version 2>/dev/null)
+			fi
+		fi
 	fi
 	host_vendor=$(trim_string "$host_vendor")
 	host_product=$(trim_string "$host_product")
@@ -927,8 +1503,12 @@ get_arch() {
 
 get_init() {
 	init_name=
-	if [ -r /proc/1/comm ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/1/comm ]; then
 		read -r init_name < /proc/1/comm
+	fi
+	if [ -z "$init_name" ] && command -v ps >/dev/null 2>&1; then
+		init_name=$(ps -p 1 -o comm= 2>/dev/null)
+		init_name=${init_name##*/}
 	fi
 	init_name=$(trim_string "$init_name")
 	if [ -z "$init_name" ]; then
@@ -940,13 +1520,24 @@ get_init() {
 get_swap() {
 	swap_total=0
 	swap_free=0
-	if [ -r /proc/meminfo ]; then
+	swap_used=0
+	swap_from_bsd=0
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/meminfo ]; then
 		while read -r key value rest; do
 			case "$key" in
 				SwapTotal:) swap_total=$value ;;
 				SwapFree:) swap_free=$value ;;
 			esac
 		done < /proc/meminfo
+	else
+		bsd_swap=$(bsd_swap_info)
+		if [ -z "$bsd_swap" ]; then
+			printf 'Unknown'
+			return
+		fi
+		swap_total=${bsd_swap%% *}
+		swap_used=${bsd_swap#* }
+		swap_from_bsd=1
 	fi
 	case "$swap_total" in
 		''|*[!0-9]*)
@@ -958,23 +1549,65 @@ get_swap() {
 		printf 'None'
 		return
 	fi
-	case "$swap_free" in
-		''|*[!0-9]*) swap_free=0 ;;
-	esac
-	if [ "$swap_free" -gt "$swap_total" ]; then
-		swap_free=$swap_total
+	if [ "$swap_from_bsd" -eq 0 ]; then
+		case "$swap_free" in
+			''|*[!0-9]*) swap_free=0 ;;
+		esac
+		if [ "$swap_free" -gt "$swap_total" ]; then
+			swap_free=$swap_total
+		fi
+		swap_used=$((swap_total - swap_free))
+	else
+		case "$swap_used" in
+			''|*[!0-9]*) swap_used=0 ;;
+		esac
+		if [ "$swap_used" -gt "$swap_total" ]; then
+			swap_used=$swap_total
+		fi
 	fi
-	swap_used=$((swap_total - swap_free))
 	swap_percent=$((swap_used * 100 / swap_total))
 	printf '%s / %s (%s%%)' "$(format_kib "$swap_used")" "$(format_kib "$swap_total")" "$swap_percent"
 }
 
 get_load() {
-	if [ -r /proc/loadavg ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/loadavg ]; then
 		read -r load1 load5 load15 load_rest < /proc/loadavg
 		if [ -n "$load1" ] && [ -n "$load5" ] && [ -n "$load15" ]; then
 			printf '%s %s %s' "$load1" "$load5" "$load15"
 			return
+		fi
+	fi
+	if command -v sysctl >/dev/null 2>&1; then
+		load_raw=$(sysctl -n vm.loadavg 2>/dev/null)
+		if [ -n "$load_raw" ]; then
+			load_raw=$(printf '%s' "$load_raw" | tr -d '{}')
+			set -- $load_raw
+			if [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ]; then
+				printf '%s %s %s' "$1" "$2" "$3"
+				return
+			fi
+		fi
+	fi
+	if command -v uptime >/dev/null 2>&1; then
+		load_uptime=$(uptime 2>/dev/null)
+		case "$load_uptime" in
+			*"load averages:"*)
+				load_rest=${load_uptime#*load averages:}
+				;;
+			*"load average:"*)
+				load_rest=${load_uptime#*load average:}
+				;;
+			*)
+				load_rest=
+				;;
+		esac
+		if [ -n "$load_rest" ]; then
+			load_rest=$(printf '%s' "$load_rest" | tr ',' ' ')
+			set -- $load_rest
+			if [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ -n "${3:-}" ]; then
+				printf '%s %s %s' "$1" "$2" "$3"
+				return
+			fi
 		fi
 	fi
 	printf 'Unknown'
@@ -982,11 +1615,25 @@ get_load() {
 
 get_processes() {
 	proc_count=0
-	for proc_dir in /proc/[0-9]*; do
-		if [ -d "$proc_dir" ]; then
-			proc_count=$((proc_count + 1))
+	if [ "$is_bsd" -eq 0 ]; then
+		for proc_dir in /proc/[0-9]*; do
+			if [ -d "$proc_dir" ]; then
+				proc_count=$((proc_count + 1))
+			fi
+		done
+	fi
+	if [ "$proc_count" -le 0 ] && command -v ps >/dev/null 2>&1; then
+		proc_out=$(ps -ax -o pid= 2>/dev/null)
+		if [ -z "$proc_out" ]; then
+			proc_out=$(ps -A -o pid= 2>/dev/null)
 		fi
-	done
+		if [ -z "$proc_out" ]; then
+			proc_out=$(ps -e -o pid= 2>/dev/null)
+		fi
+		if [ -n "$proc_out" ]; then
+			proc_count=$(printf '%s\n' "$proc_out" | count_lines)
+		fi
+	fi
 	if [ "$proc_count" -gt 0 ]; then
 		printf '%s' "$proc_count"
 	else
@@ -1032,8 +1679,20 @@ get_timezone() {
 	if [ -z "$tz_val" ] && [ -r /etc/timezone ]; then
 		read -r tz_val < /etc/timezone
 	fi
+	if [ -z "$tz_val" ] && [ -r /var/db/zoneinfo ]; then
+		read -r tz_val < /var/db/zoneinfo
+	fi
 	if [ -z "$tz_val" ] && [ -L /etc/localtime ] && command -v readlink >/dev/null 2>&1; then
 		tz_val=$(readlink /etc/localtime 2>/dev/null)
+	fi
+	if [ -z "$tz_val" ]; then
+		case "$uname_s" in
+			FreeBSD|NetBSD|OpenBSD|DragonFly)
+				if command -v date >/dev/null 2>&1; then
+					tz_val=$(date +%Z 2>/dev/null)
+				fi
+				;;
+		esac
 	fi
 	tz_val=$(trim_string "$tz_val")
 	if [ -z "$tz_val" ]; then
@@ -1069,7 +1728,7 @@ get_cores() {
 	cores_per_socket=0
 	cores_sockets=0
 	cores_phys_ids=' '
-	if [ -r /proc/cpuinfo ]; then
+	if [ "$is_bsd" -eq 0 ] && [ -r /proc/cpuinfo ]; then
 		while IFS= read -r line; do
 			case "$line" in
 				"processor"*:*)
@@ -1101,6 +1760,13 @@ get_cores() {
 					;;
 			esac
 		done < /proc/cpuinfo
+	fi
+	if [ "$cores_logical" -le 0 ] && command -v sysctl >/dev/null 2>&1; then
+		cores_val=$(sysctl -n hw.ncpu 2>/dev/null)
+		case "$cores_val" in
+			''|*[!0-9]*) ;;
+			*) cores_logical=$cores_val ;;
+		esac
 	fi
 	if [ "$cores_logical" -le 0 ]; then
 		printf 'Unknown'
@@ -1144,6 +1810,151 @@ get_battery() {
 			return
 		fi
 	done
+
+	if command -v acpiconf >/dev/null 2>&1; then
+		bat_acpi=$(acpiconf -i 0 2>/dev/null)
+		if [ -n "$bat_acpi" ]; then
+			bat_result=$(printf '%s\n' "$bat_acpi" | {
+				bat_capacity=
+				bat_status=
+				while IFS= read -r line; do
+					case "$line" in
+						*"Remaining capacity:"*)
+							bat_capacity=${line#*:}
+							;;
+						*"State:"*)
+							bat_status=${line#*:}
+							;;
+					esac
+				done
+				bat_capacity=$(trim_string "$bat_capacity")
+				bat_status=$(trim_string "$bat_status")
+				printf '%s|%s' "$bat_capacity" "$bat_status"
+			})
+			bat_capacity=${bat_result%%|*}
+			bat_status=${bat_result#*|}
+			case "$bat_capacity" in
+				*%) bat_capacity=${bat_capacity%\%} ;;
+			esac
+			case "$bat_capacity" in
+				''|*[!0-9]*) bat_capacity= ;;
+			esac
+			if [ -n "$bat_capacity" ]; then
+				if [ -n "$bat_status" ]; then
+					printf '%s%% (%s)' "$bat_capacity" "$bat_status"
+				else
+					printf '%s%%' "$bat_capacity"
+				fi
+				return
+			fi
+		fi
+	fi
+
+	if command -v sysctl >/dev/null 2>&1; then
+		bat_capacity=$(sysctl -n hw.acpi.battery.life 2>/dev/null)
+		case "$bat_capacity" in
+			''|*[!0-9]*) bat_capacity= ;;
+		esac
+		if [ -n "$bat_capacity" ]; then
+			printf '%s%%' "$bat_capacity"
+			return
+		fi
+	fi
+
+	if command -v apm >/dev/null 2>&1; then
+		bat_capacity=$(apm -l 2>/dev/null)
+		case "$bat_capacity" in
+			''|*[!0-9]*) bat_capacity= ;;
+		esac
+		bat_state=$(apm -b 2>/dev/null)
+		if [ -n "$bat_capacity" ] && [ "$bat_state" != "4" ]; then
+			bat_status=
+			case "$bat_state" in
+				0) bat_status='high' ;;
+				1) bat_status='low' ;;
+				2) bat_status='critical' ;;
+				3) bat_status='charging' ;;
+			esac
+			if [ -n "$bat_status" ]; then
+				printf '%s%% (%s)' "$bat_capacity" "$bat_status"
+			else
+				printf '%s%%' "$bat_capacity"
+			fi
+			return
+		fi
+	fi
+
+	if command -v envstat >/dev/null 2>&1; then
+		env_out=$(envstat -d acpibat0 2>/dev/null)
+		if [ -n "$env_out" ]; then
+			bat_nums=$(printf '%s\n' "$env_out" | {
+				bat_charge=
+				bat_full=
+				while IFS= read -r line; do
+					case "$line" in
+						*charge:*)
+							if [ -z "$bat_charge" ]; then
+								bat_val=${line##*:}
+								set -- $bat_val
+								bat_charge=${1:-}
+							fi
+							;;
+						*last-full-capacity:*|*design-capacity:*)
+							if [ -z "$bat_full" ]; then
+								bat_val=${line##*:}
+								set -- $bat_val
+								bat_full=${1:-}
+							fi
+							;;
+					esac
+				done
+				printf '%s %s' "$bat_charge" "$bat_full"
+			})
+			bat_charge=${bat_nums%% *}
+			bat_full=${bat_nums#* }
+			if [ -n "$bat_charge" ] && [ -n "$bat_full" ] && command -v awk >/dev/null 2>&1; then
+				case "$bat_charge$bat_full" in
+					*[!0-9.]*) ;;
+					*)
+						if [ "$bat_full" != "0" ] && [ "$bat_full" != "0.000" ]; then
+							bat_capacity=$(awk -v c="$bat_charge" -v f="$bat_full" 'BEGIN { if (f > 0) printf "%d", (c * 100 / f) + 0.5 }' 2>/dev/null)
+							case "$bat_capacity" in
+								''|*[!0-9]*) ;;
+								*)
+									printf '%s%%' "$bat_capacity"
+									return
+									;;
+							esac
+						fi
+						;;
+				esac
+			fi
+		fi
+	fi
+
+	if command -v acpi >/dev/null 2>&1; then
+		bat_acpi=$(acpi -b 2>/dev/null)
+		if [ -n "$bat_acpi" ]; then
+			bat_capacity=$(printf '%s\n' "$bat_acpi" | while IFS= read -r line; do
+				case "$line" in
+					*%*)
+						bat_pct=${line%%%*}
+						bat_pct=${bat_pct##* }
+						bat_pct=${bat_pct##*,}
+						printf '%s' "$bat_pct"
+						break
+						;;
+				esac
+			done)
+			case "$bat_capacity" in
+				''|*[!0-9]*) bat_capacity= ;;
+			esac
+			if [ -n "$bat_capacity" ]; then
+				printf '%s%%' "$bat_capacity"
+				return
+			fi
+		fi
+	fi
 	printf 'None'
 }
 
@@ -1174,6 +1985,31 @@ get_ip() {
 			done)
 		fi
 	fi
+	if [ -z "$ip_addrs" ] && command -v ifconfig >/dev/null 2>&1; then
+		ifconfig_out=$(ifconfig 2>/dev/null)
+		if [ -n "$ifconfig_out" ]; then
+			ip_addrs=$(printf '%s\n' "$ifconfig_out" | while IFS= read -r line; do
+				case "$line" in
+					*"inet "*)
+						ip_rest=${line#*inet }
+						ip_addr=${ip_rest%% *}
+						ip_addr=${ip_addr%%/*}
+						case "$ip_addr" in
+							''|127.*|::1)
+								;;
+							*)
+								if [ -n "$ip_first" ]; then
+									printf ' '
+								fi
+								ip_first=1
+								printf '%s' "$ip_addr"
+								;;
+						esac
+						;;
+				esac
+			done)
+		fi
+	fi
 	if [ -z "$ip_addrs" ]; then
 		ip_addrs='Unknown'
 	fi
@@ -1198,6 +2034,12 @@ get_packages() {
 	elif command -v xbps-query >/dev/null 2>&1; then
 		pkg_count=$(xbps-query -l 2>/dev/null | count_lines)
 		pkg_mgr=xbps
+	elif command -v pkg_info >/dev/null 2>&1; then
+		pkg_count=$(pkg_info 2>/dev/null | count_lines)
+		pkg_mgr=pkg_info
+	elif command -v pkgin >/dev/null 2>&1; then
+		pkg_count=$(pkgin list 2>/dev/null | count_lines)
+		pkg_mgr=pkgin
 	elif command -v pkg >/dev/null 2>&1; then
 		pkg_count=$(pkg info 2>/dev/null | count_lines)
 		pkg_mgr=pkg
@@ -1233,7 +2075,12 @@ get_temp() {
 		temp_c=$(((temp_max + 500) / 1000))
 		printf '%s°C' "$temp_c"
 	else
-		printf 'Unknown'
+		temp_c=$(bsd_temp_info)
+		if [ -n "$temp_c" ]; then
+			printf '%s°C' "$temp_c"
+		else
+			printf 'Unknown'
+		fi
 	fi
 }
 
@@ -1880,11 +2727,15 @@ main() {
 	fi
 	setup_colors
 
+	uname_s=$(uname -s 2>/dev/null || printf 'Linux')
+	case "$uname_s" in
+		FreeBSD|NetBSD|OpenBSD|DragonFly) is_bsd=1 ;;
+		*) is_bsd=0 ;;
+	esac
 	os_pretty=$(get_os)
 	distro_ids=$(get_distro_id)
 	os_id=${distro_ids%% *}
 	os_id_like=${distro_ids#* }
-	uname_s=$(uname -s 2>/dev/null || printf 'Linux')
 	logo_name=$(detect_logo "$os_id" "$os_id_like" "$os_pretty" "$uname_s")
 	if [ -n "$logo_override" ]; then
 		logo_name=$logo_override
