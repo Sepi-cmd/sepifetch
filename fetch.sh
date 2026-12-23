@@ -40,7 +40,7 @@ usage() {
 	printf '%s\n' \
 		"sepifetch - minimal POSIX shell system information fetch utility" \
 		"" \
-		"Usage: sepifetch [options] [logo-name]" \
+		"Usage: ${0##*/} [options] [logo-name]" \
 		"" \
 		"Options:" \
 		"  -a, --all           Show extra fields (same as all=on in config)" \

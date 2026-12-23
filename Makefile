@@ -1,18 +1,18 @@
 CC ?= cc
 CFLAGS ?= -O2
-SHELLC ?= shellc
 
 .PHONY: all clean regenerate
 
 all: sepifetch
 
 sepifetch: fetch.sh.c
-	$(CC) $(CFLAGS) -s -o $@ fetch.sh.c
+	$(CC) $(CFLAGS) -o $@ fetch.sh.c
 
-# Regenerate the C wrapper from fetch.sh (requires shellc in PATH).
-# Source: https://github.com/chenzhch/shellc
+fetch.sh.c: fetch.sh embed.sh
+	sh embed.sh fetch.sh > fetch.sh.c
+
 regenerate:
-	$(SHELLC) sh fetch.sh -t
+	sh embed.sh fetch.sh > fetch.sh.c
 
 clean:
-	rm -f sepifetch
+	rm -f sepifetch fetch.sh.c

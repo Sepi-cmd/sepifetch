@@ -99,30 +99,30 @@ cp config.example "${XDG_CONFIG_HOME:-$HOME/.config}/sepifetch/config"
 Comments start with `#`, values may be quoted, and boolean options accept `on/off`,
 `true/false`, `yes/no`, or `1/0`.
 
-## Binary build with shellc
+## Embedded C launcher build
 
-This branch includes a compiled x86-64 Linux binary named `sepifetch`, generated from
-`fetch.sh` with [shellc](https://github.com/chenzhch/shellc):
+This branch includes a plain, unobfuscated C launcher named `sepifetch` (prebuilt for
+x86-64 Linux) that embeds `fetch.sh` verbatim and runs it with `sh -c`:
 
 ```sh
-# Build shellc itself
-cc shellc.c -O2 -o shellc
+# Regenerate fetch.sh.c from fetch.sh
+make regenerate
 
-# Convert fetch.sh into C (traceable mode, no pthread/ptrace requirement)
-./shellc sh fetch.sh -t
-
-# Compile the generated wrapper
-cc fetch.sh.c -O2 -s -o sepifetch
+# Compile the generated launcher
+make
 ```
 
-Or simply run `make` (`make regenerate` re-runs shellc if it is installed in `PATH`).
+Or directly:
 
-`fetch.sh.c` embeds the obfuscated script and the shellc launcher. The binary still invokes
-`sh` at runtime and uses a temporary FIFO under `/tmp`, so a POSIX shell and a writable
-`/tmp` are required. The wrapper also hardcodes the usage name `sepifetch` because the
-script is executed from a temporary path. The `fetch.sh.c` file and compiled binary
-incorporate shellc runtime code (GPLv3; see `LICENSE-shellc`); `fetch.sh` itself remains
-BSD 3-Clause.
+```sh
+sh embed.sh fetch.sh > fetch.sh.c
+cc -O2 -o sepifetch fetch.sh.c
+```
+
+`fetch.sh.c` stores the complete script as a readable C string; there is no
+obfuscation, shellc runtime or temporary FIFO. The launcher still invokes `sh` at
+runtime, so a POSIX shell is required, and it passes `sepifetch` as `$0` so usage
+output matches the binary name. `fetch.sh` itself remains BSD 3-Clause.
 
 ## Requirements
 
